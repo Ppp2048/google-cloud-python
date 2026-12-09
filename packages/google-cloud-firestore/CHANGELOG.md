@@ -4,6 +4,13 @@
 
 [1]: https://pypi.org/project/google-cloud-firestore/#history
 
+## [2.34.3](https://github.com/googleapis/google-cloud-python/compare/google-cloud-firestore-v2.34.2...google-cloud-firestore-v2.34.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **firestore:** handle optional _universe_domain for mypy ([#19407](https://github.com/googleapis/google-cloud-python/issues/19407)) ([fd901f9](https://github.com/googleapis/google-cloud-python/commit/fd901f92727c5217fcc93403f5ecacfbb7c34176))
+
 ## [2.34.2](https://github.com/googleapis/google-cloud-python/compare/google-cloud-firestore-v2.34.1...google-cloud-firestore-v2.34.2) (2026-12-03)
 
 
