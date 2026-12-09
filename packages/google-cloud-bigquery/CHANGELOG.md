@@ -4,6 +4,14 @@
 
 [1]: https://pypi.org/project/google-cloud-bigquery/#history
 
+## [3.47.2](https://github.com/googleapis/google-cloud-python/compare/google-cloud-bigquery-v3.47.1...google-cloud-bigquery-v3.47.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **bigquery:** handle optional _universe_domain for mypy ([#19409](https://github.com/googleapis/google-cloud-python/issues/19409)) ([752df8f](https://github.com/googleapis/google-cloud-python/commit/752df8f7c88d1020b2ef3501f5d4f2a0befab15e))
+* **bigquery:** inherit universe_domain and guard custom endpoints in _ensure_bqstorage_client ([#19199](https://github.com/googleapis/google-cloud-python/issues/19199)) ([6d65ce8](https://github.com/googleapis/google-cloud-python/commit/6d65ce8c78a9b06d6ff6e7db2a0737600b0e8370))
+
 ## [3.47.1](https://github.com/googleapis/google-cloud-python/compare/google-cloud-bigquery-v3.47.0...google-cloud-bigquery-v3.47.1) (2026-12-03)
 
 
