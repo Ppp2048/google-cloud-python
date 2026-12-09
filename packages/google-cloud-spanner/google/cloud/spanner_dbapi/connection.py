@@ -19,18 +19,19 @@ import warnings
 from typing import Optional
 
 from google.api_core.client_options import ClientOptions
-from google.api_core.exceptions import Aborted
 from google.api_core.gapic_v1.client_info import ClientInfo
 from google.auth.credentials import AnonymousCredentials
 
 from google.cloud import spanner_v1 as spanner
 from google.cloud.spanner_dbapi import partition_helper
 from google.cloud.spanner_dbapi.batch_dml_executor import BatchDmlExecutor, BatchMode
+from google.cloud.spanner_dbapi.checksum import RETRY_ABORTED_ERROR
 from google.cloud.spanner_dbapi.cursor import Cursor
 from google.cloud.spanner_dbapi.exceptions import (
     InterfaceError,
     OperationalError,
     ProgrammingError,
+    RetryAborted,
 )
 from google.cloud.spanner_dbapi.parsed_statement import (
     AutocommitDmlMode,
@@ -479,9 +480,26 @@ class Connection:
         :rtype: :class:`google.cloud.spanner_v1.transaction.Transaction`
         :returns: A Cloud Spanner transaction object, ready to use.
         """
+        return self._transaction_checkout()
+
+    def _transaction_checkout(
+        self, previous_transaction_id: Optional[bytes] = None
+    ) -> Optional[spanner.transaction.Transaction]:
+        """Get or start the active Cloud Spanner read-write transaction.
+
+        When ``previous_transaction_id`` is supplied by retry logic on a
+        multiplexed session, attaches it to the newly created transaction so
+        Spanner preserves lock priority.
+        """
         if not self.read_only and self._client_transaction_started:
             if not self._spanner_transaction_started:
-                self._transaction = self._session_checkout().transaction()
+                session = self._session_checkout()
+                if previous_transaction_id and session.is_multiplexed:
+                    self._transaction = session.transaction(
+                        _previous_transaction_id=previous_transaction_id
+                    )
+                else:
+                    self._transaction = session.transaction()
                 self._transaction.transaction_tag = self.transaction_tag
                 if self._transaction_isolation_level:
                     self._transaction.isolation_level = (
@@ -550,7 +568,7 @@ class Connection:
         self._transaction_begin_marked = True
         self._transaction_isolation_level = isolation_level
 
-    def commit(self):
+    def commit(self) -> None:
         """Commits any pending transaction to the database.
         This is a no-op if there is no active client transaction.
         """
@@ -564,14 +582,61 @@ class Connection:
             return
 
         try:
-            self.run_prior_DDL_statements()
+            # Flush buffered DDL statements once outside the transaction retry
+            # loop. Spanner DDL executes outside read-write transactions and
+            # does not return retryable transaction Aborted errors, so any
+            # failure (including an unexpected Aborted) must propagate directly
+            # rather than entering transaction retry after DDL is cleared.
+            try:
+                self.run_prior_DDL_statements()
+            except Exception:
+                self._rollback_uncommitted_transaction()
+                raise
             if self._spanner_transaction_started and not self._read_only:
-                self._transaction.commit()
-        except Aborted:
-            self._transaction_helper.retry_transaction()
-            self.commit()
+                self._commit_with_retry()
         finally:
             self._reset_post_commit_or_rollback()
+
+    def _commit_with_retry(self) -> None:
+        """Commit the active read-write transaction, replaying it on abort.
+
+        If ``Commit`` returns ``Aborted``, ``run_with_retry()`` calls
+        ``retry_transaction()`` to start a fresh Spanner transaction and replay
+        all statements recorded earlier in the transaction before calling
+        ``_commit_once()`` again to commit that new transaction.
+        """
+        is_retry_attempt = False
+
+        def _commit_once() -> None:
+            nonlocal is_retry_attempt
+            # After an abort, statement replay must have started a new Spanner
+            # transaction before we try to commit it.
+            if (
+                not self._spanner_transaction_started
+                or self._transaction is None
+                or (is_retry_attempt and not self._transaction._transaction_id)
+            ):
+                raise RetryAborted(RETRY_ABORTED_ERROR)
+            is_retry_attempt = True
+            self._transaction.commit()
+
+        self._transaction_helper.run_with_retry(_commit_once)
+
+    def _rollback_uncommitted_transaction(self) -> None:
+        """Best-effort rollback of an active uncommitted backend transaction."""
+        if (
+            not self._spanner_transaction_started
+            or self._read_only
+            or self._transaction is None
+        ):
+            return
+        try:
+            self._transaction.rollback()
+        except Exception:
+            pass
+        finally:
+            self._spanner_transaction_started = False
+            self._transaction = None
 
     def rollback(self):
         """Rolls back any pending transaction.
@@ -589,7 +654,34 @@ class Connection:
         finally:
             self._reset_post_commit_or_rollback()
 
-    def _reset_post_commit_or_rollback(self):
+    def _reset_for_retry(self) -> Optional[bytes]:
+        """Reset Spanner-side transaction and batch state before a retry attempt.
+
+        Client-side transaction state (such as whether ``begin()`` was called)
+        remains active across retry attempts. Returns the aborted transaction's
+        ID (or carried-over retry transaction ID) so the retry checkout can
+        forward it on multiplexed sessions to retain lock priority.
+        """
+        previous_transaction_id: Optional[bytes] = None
+        if (
+            self._spanner_transaction_started
+            and not self._read_only
+            and self._transaction is not None
+        ):
+            for attribute_name in (
+                "_transaction_id",
+                "_multiplexed_session_previous_transaction_id",
+            ):
+                candidate_id = getattr(self._transaction, attribute_name, None)
+                if isinstance(candidate_id, bytes) and candidate_id:
+                    previous_transaction_id = candidate_id
+                    break
+        self._spanner_transaction_started = False
+        self._batch_mode = BatchMode.NONE
+        self._transaction = None
+        return previous_transaction_id
+
+    def _reset_post_commit_or_rollback(self) -> None:
         self._release_session()
         self._transaction_helper.reset()
         self._transaction_begin_marked = False

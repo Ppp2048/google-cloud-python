@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, Any, List
 
 from google.api_core.exceptions import Aborted
 from google.rpc.code_pb2 import ABORTED, OK
@@ -26,6 +26,7 @@ from google.cloud.spanner_dbapi.parsed_statement import (
     StatementType,
 )
 from google.cloud.spanner_dbapi.utils import StreamedManyResultSets
+from google.cloud.spanner_v1._helpers import _is_non_string_sequence
 
 if TYPE_CHECKING:
     from google.cloud.spanner_dbapi.cursor import Cursor
@@ -108,8 +109,7 @@ def run_batch_dml(cursor: "Cursor", statements: List[Statement]):
                     kwargs["timeout"] = cursor.timeout
                 status, res = transaction.batch_update(statements_tuple, **kwargs)
                 if status.code == ABORTED:
-                    connection._transaction = None
-                    raise Aborted(status.message)
+                    raise _aborted_from_status(status)
                 elif status.code != OK:
                     if not transaction._transaction_id:
                         # This should normally not happen,
@@ -125,17 +125,26 @@ def run_batch_dml(cursor: "Cursor", statements: List[Statement]):
                 many_result_set.add_iter(res)
                 cursor._row_count = sum([max(val, 0) for val in res])
                 return many_result_set
-            except Aborted:
+            except Aborted as exception:
                 # We are raising it so it could be handled in transaction_helper.py and is retried
                 if cursor._in_retry_mode:
                     raise
                 else:
-                    connection._transaction_helper.retry_transaction()
+                    connection._transaction_helper.retry_transaction(
+                        aborted_exception=exception
+                    )
             except Exception as ex:
                 if not transaction._transaction_id:
                     transaction._reset_and_begin()
                     continue
                 raise ex
+
+
+def _aborted_from_status(status: Any) -> Aborted:
+    details = getattr(status, "details", None)
+    if _is_non_string_sequence(details):
+        return Aborted(status.message, details=details)
+    return Aborted(status.message)
 
 
 def _do_batch_update_autocommit(transaction, statements, timeout=None):
@@ -147,7 +156,7 @@ def _do_batch_update_autocommit(transaction, statements, timeout=None):
 
     status, res = transaction.batch_update(statements, **kwargs)
     if status.code == ABORTED:
-        raise Aborted(status.message)
+        raise _aborted_from_status(status)
     elif status.code != OK:
         raise OperationalError(status.message)
     return res

@@ -21,6 +21,8 @@ from google.api_core.exceptions import (
     Unknown,
     from_grpc_error,
 )
+from google.protobuf.duration_pb2 import Duration
+from google.rpc.error_details_pb2 import RetryInfo
 
 from google.cloud.spanner_dbapi.batch_dml_executor import BatchMode
 from google.cloud.spanner_dbapi.checksum import (
@@ -28,6 +30,7 @@ from google.cloud.spanner_dbapi.checksum import (
     ChecksumIterator,
     ResultsChecksum,
 )
+from google.cloud.spanner_dbapi.connection import Connection
 from google.cloud.spanner_dbapi.exceptions import (
     OperationalError,
     ProgrammingError,
@@ -51,7 +54,7 @@ from google.cloud.spanner_v1 import (
     Type,
     TypeCode,
 )
-from google.cloud.spanner_v1._helpers import _make_value_pb
+from google.cloud.spanner_v1._helpers import _MAX_RETRY_DELAY_SECS, _make_value_pb
 from google.cloud.spanner_v1.exceptions import wrap_with_request_id
 from google.cloud.spanner_v1.streamed import StreamedResultSet
 
@@ -647,23 +650,25 @@ class TestTransactionHelper(unittest.TestCase):
         )
 
     def test_set_connection_for_retry_preserves_transaction_begin_marked(self):
-        """Verify _set_connection_for_retry preserves client-side begin state."""
-        self._under_test._connection._spanner_transaction_started = True
-        self._under_test._connection._transaction_begin_marked = True
-        self._under_test._connection._transaction_isolation_level = (
+        """Verify _set_connection_for_retry delegates to Connection._reset_for_retry."""
+        connection = Connection(mock.MagicMock(), mock.MagicMock())
+        helper = TransactionRetryHelper(connection)
+        connection._spanner_transaction_started = True
+        connection._transaction_begin_marked = True
+        connection._transaction_isolation_level = (
             TransactionOptions.IsolationLevel.REPEATABLE_READ
         )
-        self._under_test._connection._batch_mode = BatchMode.DML
+        connection._batch_mode = BatchMode.DML
 
-        self._under_test._set_connection_for_retry()
+        helper._set_connection_for_retry()
 
-        self.assertFalse(self._under_test._connection._spanner_transaction_started)
-        self.assertTrue(self._under_test._connection._transaction_begin_marked)
+        self.assertFalse(connection._spanner_transaction_started)
+        self.assertTrue(connection._transaction_begin_marked)
         self.assertEqual(
-            self._under_test._connection._transaction_isolation_level,
+            connection._transaction_isolation_level,
             TransactionOptions.IsolationLevel.REPEATABLE_READ,
         )
-        self.assertEqual(self._under_test._connection._batch_mode, BatchMode.NONE)
+        self.assertEqual(connection._batch_mode, BatchMode.NONE)
 
     def test_add_checksum_iterator_for_retry_when_not_in_transaction(self):
         self._under_test._connection._client_transaction_started = False
@@ -1375,3 +1380,325 @@ class TestTransactionHelper(unittest.TestCase):
         self.assertEqual(attempt_2_iterator.close_count, 0)
         self.assertIs(checksum_iterator.iterator, attempt_2_iterator)
         self.assertEqual(list(checksum_iterator), [(2,)])
+
+    def test_retry_transaction_honors_retry_info_and_skips_zero_sleep(self):
+        def make_trailer_aborted(nanos: int) -> Aborted:
+            retry_info = RetryInfo(retry_delay=Duration(seconds=0, nanos=nanos))
+            cause = mock.Mock()
+            cause.trailing_metadata.return_value = (
+                ("google.rpc.retryinfo-bin", retry_info.SerializeToString()),
+            )
+            return Aborted("commit aborted", errors=[cause])
+
+        cases = [
+            ("trailing_metadata", make_trailer_aborted(150_000_000), None, 0.15),
+            (
+                "structured_details",
+                Aborted(
+                    "aborted with details",
+                    details=[
+                        RetryInfo(retry_delay=Duration(seconds=0, nanos=250_000_000))
+                    ],
+                ),
+                None,
+                0.25,
+            ),
+            ("zero_default_delay", Aborted("plain abort"), 0.0, None),
+        ]
+        for case_name, aborted_exception, default_retry_delay, expected_sleep in cases:
+            with self.subTest(case=case_name):
+                self._under_test.reset()
+                execute_statement = ExecuteStatement(
+                    statement_type=CursorStatementType.EXECUTE,
+                    cursor=self._mock_cursor,
+                    sql=SQL,
+                    args=ARGS,
+                    result_type=ResultType.NONE,
+                    result_details=None,
+                )
+                self._under_test._statement_result_details_list.append(
+                    execute_statement
+                )
+                call_order = []
+                self._under_test._connection.cursor().execute = mock.Mock(
+                    side_effect=lambda *_args: call_order.append("replay")
+                )
+
+                with mock.patch(
+                    "google.cloud.spanner_dbapi.transaction_helper.time.sleep",
+                    side_effect=lambda delay: call_order.append(("sleep", delay)),
+                ) as sleep_mock:
+                    self._under_test.retry_transaction(
+                        default_retry_delay=default_retry_delay,
+                        aborted_exception=aborted_exception,
+                    )
+
+                if expected_sleep is None:
+                    sleep_mock.assert_not_called()
+                    self.assertEqual(call_order, ["replay"])
+                else:
+                    sleep_mock.assert_called_once_with(expected_sleep)
+                    self.assertEqual(call_order, [("sleep", expected_sleep), "replay"])
+
+    def test_retry_transaction_fallback_backoff_progresses_per_attempt(self):
+        execute_statement = ExecuteStatement(
+            statement_type=CursorStatementType.EXECUTE,
+            cursor=self._mock_cursor,
+            sql=SQL,
+            args=ARGS,
+            result_type=ResultType.NONE,
+            result_details=None,
+        )
+        self._under_test._statement_result_details_list.append(execute_statement)
+        self._under_test._connection.cursor().execute = mock.Mock(
+            side_effect=[Aborted("replay 1"), Aborted("replay 2"), None]
+        )
+
+        with (
+            mock.patch(
+                "google.cloud.spanner_v1._helpers.random.random", return_value=1.0
+            ),
+            mock.patch(
+                "google.cloud.spanner_dbapi.transaction_helper.time.sleep"
+            ) as sleep_mock,
+        ):
+            self._under_test.retry_transaction(aborted_exception=Aborted("initial"))
+
+        delays = [call.args[0] for call in sleep_mock.call_args_list]
+        self.assertEqual(len(delays), 3)
+        self.assertAlmostEqual(delays[0], 0.02)
+        self.assertAlmostEqual(delays[1], 0.02 * 1.3)
+        self.assertAlmostEqual(delays[2], 0.02 * (1.3**2))
+
+    def test_run_with_retry_returns_result_without_retrying(self):
+        with (
+            mock.patch.object(
+                self._under_test, "retry_transaction"
+            ) as retry_transaction_mock,
+            mock.patch(
+                "google.cloud.spanner_dbapi.transaction_helper.time.sleep"
+            ) as sleep_mock,
+        ):
+            result = self._under_test.run_with_retry(lambda: "ok")
+        self.assertEqual(result, "ok")
+        retry_transaction_mock.assert_not_called()
+        sleep_mock.assert_not_called()
+
+    def test_run_with_retry_propagates_non_aborted_errors(self):
+        for error_type, error_message in (
+            (RuntimeError, "fatal error"),
+            (RetryAborted, RETRY_ABORTED_ERROR),
+        ):
+            with self.subTest(error_type=error_type.__name__):
+                with (
+                    mock.patch.object(
+                        self._under_test, "retry_transaction"
+                    ) as retry_transaction_mock,
+                    mock.patch(
+                        "google.cloud.spanner_dbapi.transaction_helper.time.sleep"
+                    ) as sleep_mock,
+                ):
+                    with self.assertRaisesRegex(error_type, error_message):
+                        self._under_test.run_with_retry(
+                            mock.Mock(side_effect=error_type(error_message))
+                        )
+                retry_transaction_mock.assert_not_called()
+                sleep_mock.assert_not_called()
+
+    def test_run_with_retry_interleaved_aborts_and_default_retry_delay(self):
+        # Per-RPC connection.timeout does not prematurely cut off retries;
+        # interleaved operation and replay aborts share attempt counting and backoff.
+        self._under_test._connection.timeout = 0.5
+        execute_statement = ExecuteStatement(
+            statement_type=CursorStatementType.EXECUTE,
+            cursor=self._mock_cursor,
+            sql=SQL,
+            args=ARGS,
+            result_type=ResultType.NONE,
+            result_details=None,
+        )
+        self._under_test._statement_result_details_list.append(execute_statement)
+        self._under_test._connection.cursor().execute = mock.Mock(
+            side_effect=[Aborted("replay abort"), None, None]
+        )
+
+        retry_info = RetryInfo(retry_delay=Duration(seconds=2, nanos=0))
+        cause = mock.Mock()
+        cause.trailing_metadata.return_value = (
+            ("google.rpc.retryinfo-bin", retry_info.SerializeToString()),
+        )
+        operation_calls = 0
+
+        def abort_twice_then_succeed() -> str:
+            nonlocal operation_calls
+            operation_calls += 1
+            if operation_calls == 1:
+                raise Aborted("op aborted #1", errors=[cause])
+            if operation_calls == 2:
+                raise Aborted("op aborted #2")
+            return "recovered"
+
+        with mock.patch(
+            "google.cloud.spanner_dbapi.transaction_helper.time.sleep"
+        ) as sleep_mock:
+            result = self._under_test.run_with_retry(
+                abort_twice_then_succeed, default_retry_delay=0.75
+            )
+
+        self.assertEqual(result, "recovered")
+        self.assertEqual(operation_calls, 3)
+        self.assertEqual(self._under_test._retry_attempts, 3)
+        self.assertEqual(
+            sleep_mock.call_args_list,
+            [mock.call(2.0), mock.call(0.75), mock.call(0.75)],
+        )
+
+    def test_set_connection_for_retry_delegates_to_connection_reset_for_retry(self):
+        self._under_test._connection._reset_for_retry.return_value = b"tx-1"
+        result = self._under_test._set_connection_for_retry()
+        self.assertEqual(result, b"tx-1")
+        self._under_test._connection._reset_for_retry.assert_called_once_with()
+
+    def test_retry_transaction_checks_out_retry_transaction_with_previous_id(self):
+        self._under_test._connection._reset_for_retry.side_effect = [
+            b"tx-1",
+            None,
+            b"tx-2",
+        ]
+        replay_effects = [
+            Aborted("pre-begin abort during retry"),
+            Aborted("post-begin abort during retry"),
+            None,
+        ]
+        with (
+            mock.patch("google.cloud.spanner_dbapi.transaction_helper.time.sleep"),
+            mock.patch.object(
+                self._under_test, "_replay_statements", side_effect=replay_effects
+            ),
+        ):
+            self._under_test.retry_transaction(
+                default_retry_delay=0,
+                aborted_exception=Aborted("initial abort"),
+            )
+
+        self.assertEqual(
+            self._under_test._connection._transaction_checkout.call_args_list,
+            [
+                mock.call(previous_transaction_id=b"tx-1"),
+                mock.call(previous_transaction_id=b"tx-1"),
+                mock.call(previous_transaction_id=b"tx-2"),
+            ],
+        )
+
+    def test_retry_transaction_skips_retry_checkout_when_no_previous_id(self):
+        for captured_id in (None, b""):
+            with self.subTest(captured_id=captured_id):
+                self._under_test.reset()
+                self._under_test._connection._transaction_checkout.reset_mock()
+                self._under_test._connection._reset_for_retry.return_value = captured_id
+                with (
+                    mock.patch(
+                        "google.cloud.spanner_dbapi.transaction_helper.time.sleep"
+                    ),
+                    mock.patch.object(
+                        self._under_test, "_replay_statements", return_value=None
+                    ),
+                ):
+                    self._under_test.retry_transaction(
+                        default_retry_delay=0,
+                        aborted_exception=Aborted("initial abort"),
+                    )
+                self._under_test._connection._transaction_checkout.assert_not_called()
+
+    def test_retry_transaction_resets_connection_when_retry_limit_exceeded(self):
+        self._under_test._connection._reset_for_retry.return_value = b"tx-1"
+        with (
+            mock.patch(
+                "google.cloud.spanner_dbapi.transaction_helper.MAX_INTERNAL_RETRIES", 1
+            ),
+            mock.patch("google.cloud.spanner_dbapi.transaction_helper.time.sleep"),
+            mock.patch.object(
+                self._under_test,
+                "_replay_statements",
+                side_effect=Aborted("final abort"),
+            ),
+        ):
+            with self.assertRaisesRegex(Aborted, "final abort"):
+                self._under_test.retry_transaction(
+                    default_retry_delay=0,
+                    aborted_exception=Aborted("initial abort"),
+                )
+
+        # Once before attempt 1, and once when retry limit is exceeded so the
+        # aborted/unbegun retry transaction is cleared from the connection.
+        self.assertEqual(self._under_test._connection._reset_for_retry.call_count, 2)
+
+    def test_retry_transaction_caps_oversized_retry_info_and_default_retry_delay(self):
+        oversized_retry_info = Aborted(
+            "oversized server retry delay",
+            details=[RetryInfo(retry_delay=Duration(seconds=3600, nanos=0))],
+        )
+        cases = [
+            ("oversized_retry_info", oversized_retry_info, None),
+            ("oversized_default_retry_delay", Aborted("plain abort"), 999.0),
+        ]
+        for case_name, aborted_exception, default_retry_delay in cases:
+            with self.subTest(case=case_name):
+                self._under_test.reset()
+                self._under_test._connection.cursor().execute = mock.Mock()
+                with mock.patch(
+                    "google.cloud.spanner_dbapi.transaction_helper.time.sleep"
+                ) as sleep_mock:
+                    self._under_test.retry_transaction(
+                        default_retry_delay=default_retry_delay,
+                        aborted_exception=aborted_exception,
+                    )
+                sleep_mock.assert_called_once_with(_MAX_RETRY_DELAY_SECS)
+
+    def test_retry_transaction_rolls_back_on_non_aborted_replay_failure(self):
+        for error_type, error_message in (
+            (RetryAborted, RETRY_ABORTED_ERROR),
+            (RuntimeError, "replay failed"),
+        ):
+            with self.subTest(error_type=error_type.__name__):
+                self._under_test.reset()
+                self._under_test._connection._rollback_uncommitted_transaction.reset_mock()
+                with (
+                    mock.patch(
+                        "google.cloud.spanner_dbapi.transaction_helper.time.sleep"
+                    ),
+                    mock.patch.object(
+                        self._under_test,
+                        "_replay_statements",
+                        side_effect=error_type(error_message),
+                    ),
+                ):
+                    with self.assertRaisesRegex(error_type, error_message):
+                        self._under_test.retry_transaction(
+                            aborted_exception=Aborted("initial abort")
+                        )
+                self._under_test._connection._rollback_uncommitted_transaction.assert_called_once_with()
+
+    def test_retry_transaction_does_not_roll_back_on_aborted_replay(self):
+        with (
+            mock.patch("google.cloud.spanner_dbapi.transaction_helper.time.sleep"),
+            mock.patch.object(
+                self._under_test,
+                "_replay_statements",
+                side_effect=[Aborted("replay abort"), None],
+            ),
+        ):
+            self._under_test.retry_transaction(
+                aborted_exception=Aborted("initial abort")
+            )
+        self._under_test._connection._rollback_uncommitted_transaction.assert_not_called()
+
+    def test_retry_transaction_does_not_roll_back_on_pre_reset_failure(self):
+        with self.assertRaisesRegex(
+            ValueError, "default_retry_delay must be a non-negative finite number"
+        ):
+            self._under_test.retry_transaction(
+                default_retry_delay=-1.0,
+                aborted_exception=Aborted("initial abort"),
+            )
+        self._under_test._connection._rollback_uncommitted_transaction.assert_not_called()
