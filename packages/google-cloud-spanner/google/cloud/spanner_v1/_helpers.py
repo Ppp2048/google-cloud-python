@@ -23,16 +23,22 @@ import math
 import operator
 import os
 import queue
+import random
+import sys
 import threading
 import time
 import uuid
+from collections.abc import Sequence
+from typing import Any, Iterator, List, NoReturn, Optional, Tuple
 
 import proto
 from google.api_core import datetime_helpers
 from google.api_core.exceptions import Aborted, InternalServerError
+from google.protobuf import any_pb2
 from google.protobuf.internal.enum_type_wrapper import EnumTypeWrapper
 from google.protobuf.message import DecodeError, Message
 from google.protobuf.struct_pb2 import NULL_VALUE, ListValue, Value
+from google.rpc import status_pb2
 from google.rpc.error_details_pb2 import RetryInfo
 
 from google.cloud.spanner_v1.data_types import Interval, JsonObject
@@ -71,8 +77,6 @@ try:
     gcp_resource_detector._TIMEOUT_SEC = 0.2
 except ImportError:
     GoogleCloudResourceDetector = None
-import random
-from typing import List, Tuple
 
 ENABLE_AFE_SERVER_TIMING = (
     os.environ.get("SPANNER_DISABLE_AFE_SERVER_TIMING", "").lower() != "true"
@@ -1106,7 +1110,190 @@ def _metadata_with_span_context(metadata: List[Tuple[str, str]], **kw) -> None:
         inject(setter=OpenTelemetryContextSetter(), carrier=metadata)
 
 
-def _delay_until_retry(exc, deadline, attempts, default_retry_delay=None):
+# Fallback exponential backoff parameters used only when the server does not
+# return a valid positive RetryInfo duration and no default_retry_delay is
+# provided.
+_DEFAULT_INITIAL_RETRY_DELAY_SECS = 0.02
+_DEFAULT_RETRY_DELAY_MULTIPLIER = 1.3
+# Maximum sleep duration used for fallback exponential backoff and as the
+# upper bound on retry sleeps (after checking any caller deadline).
+_MAX_RETRY_DELAY_SECS = 32.0
+
+_RETRY_INFO_METADATA_KEY = "google.rpc.retryinfo-bin"
+_GRPC_STATUS_DETAILS_METADATA_KEY = "grpc-status-details-bin"
+# Maximum valid seconds value defined by google.protobuf.Duration.
+_MAX_PROTO_DURATION_SECONDS = 315_576_000_000
+_NANOS_PER_SECOND = 1_000_000_000
+
+
+def _is_non_string_sequence(value: Any) -> bool:
+    """Return whether ``value`` is a sequence other than a text or byte buffer."""
+    return isinstance(value, Sequence) and not isinstance(
+        value, (str, bytes, bytearray, memoryview)
+    )
+
+
+def _extract_validated_retry_info_delay(retry_info: RetryInfo) -> Optional[float]:
+    """Return a positive delay in seconds from ``RetryInfo``, or ``None`` if invalid."""
+    if not retry_info.HasField("retry_delay"):
+        return None
+    seconds = retry_info.retry_delay.seconds
+    nanos = retry_info.retry_delay.nanos
+    if (
+        seconds < 0
+        or nanos < 0
+        or seconds > _MAX_PROTO_DURATION_SECONDS
+        or nanos >= _NANOS_PER_SECOND
+    ):
+        return None
+    if seconds == 0 and nanos == 0:
+        return None
+    return seconds + nanos / 1.0e9
+
+
+def _iter_metadata_bytes(metadata: Any) -> Iterator[Tuple[Any, bytes]]:
+    """Yield ``(key, payload)`` pairs for binary entries in gRPC trailing metadata.
+
+    Accepts both dictionary-style metadata and arbitrary iterables of
+    ``(key, value)`` pairs, ignoring malformed or non-bytes entries.
+    """
+    raw_entries = metadata.items() if isinstance(metadata, dict) else metadata
+    try:
+        entries = iter(raw_entries)
+    except TypeError:
+        return
+    for entry in entries:
+        try:
+            key, value = entry
+        except (TypeError, ValueError):
+            continue
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            yield key, bytes(value)
+
+
+def _extract_retry_info_from_details(details: Any) -> Optional[float]:
+    """Return the first valid positive ``RetryInfo`` delay from error details.
+
+    Supports both already-unpacked ``RetryInfo`` messages and packed
+    ``google.protobuf.Any`` entries, skipping unrelated or corrupt items.
+    """
+    if not _is_non_string_sequence(details):
+        return None
+    for detail in details:
+        if isinstance(detail, RetryInfo):
+            delay = _extract_validated_retry_info_delay(detail)
+            if delay is not None:
+                return delay
+        elif isinstance(detail, any_pb2.Any):
+            retry_info = RetryInfo()
+            try:
+                unpacked = detail.Unpack(retry_info)
+            except DecodeError:
+                continue
+            if unpacked:
+                delay = _extract_validated_retry_info_delay(retry_info)
+                if delay is not None:
+                    return delay
+    return None
+
+
+def _iter_metadata_candidates(exception: Any) -> Iterator[Any]:
+    """Yield unique objects on ``exception`` that may expose ``trailing_metadata()``."""
+    raw_candidates: List[Any] = []
+    errors = getattr(exception, "errors", None)
+    if _is_non_string_sequence(errors) and errors:
+        raw_candidates.append(errors[0])
+    response = getattr(exception, "response", None)
+    if response is not None:
+        raw_candidates.append(response)
+    raw_candidates.append(exception)
+
+    seen_ids = set()
+    for candidate in raw_candidates:
+        candidate_id = id(candidate)
+        if candidate_id in seen_ids:
+            continue
+        seen_ids.add(candidate_id)
+        yield candidate
+
+
+def _extract_retry_info_from_metadata_entry(
+    key: Any, payload: bytes
+) -> Optional[float]:
+    """Decode a single binary metadata entry and return a valid retry delay, if any."""
+    if key == _RETRY_INFO_METADATA_KEY:
+        retry_info = RetryInfo()
+        try:
+            retry_info.ParseFromString(payload)
+        except DecodeError:
+            return None
+        return _extract_validated_retry_info_delay(retry_info)
+
+    if key == _GRPC_STATUS_DETAILS_METADATA_KEY:
+        status_proto = status_pb2.Status()
+        try:
+            status_proto.ParseFromString(payload)
+        except DecodeError:
+            return None
+        return _extract_retry_info_from_details(status_proto.details)
+
+    return None
+
+
+def _extract_retry_info_from_metadata(exception: Any) -> Optional[float]:
+    """Return a valid positive ``RetryInfo`` delay from gRPC trailing metadata.
+
+    Checks both legacy ``google.rpc.retryinfo-bin`` and structured
+    ``grpc-status-details-bin`` entries across candidate gRPC call objects on
+    ``exception``.
+    """
+    for candidate in _iter_metadata_candidates(exception):
+        trailing_metadata_getter = getattr(candidate, "trailing_metadata", None)
+        if not callable(trailing_metadata_getter):
+            continue
+        try:
+            metadata = trailing_metadata_getter()
+        except Exception:
+            continue
+        for key, payload in _iter_metadata_bytes(metadata):
+            delay = _extract_retry_info_from_metadata_entry(key, payload)
+            if delay is not None:
+                return delay
+    return None
+
+
+def _extract_server_retry_delay(exception: Any) -> Optional[float]:
+    """Extract a positive server-supplied retry delay in seconds, if present.
+
+    Inspects both structured error details (``grpc-status-details-bin``) and
+    raw ``google.rpc.retryinfo-bin`` trailing metadata independently so a
+    malformed entry in one source still falls through to the other.
+    """
+    delay = _extract_retry_info_from_details(getattr(exception, "details", None))
+    if delay is not None:
+        return delay
+    return _extract_retry_info_from_metadata(exception)
+
+
+def _reraise_or_raise(exception: Any) -> NoReturn:
+    """Re-raise ``exception`` while preserving its active traceback when possible.
+
+    Uses a bare ``raise`` when called inside the matching ``except`` block, and
+    falls back to ``raise exception`` when called outside an active exception
+    handler (where bare ``raise`` would raise ``RuntimeError``).
+    """
+    if sys.exc_info()[1] is exception:
+        raise
+    raise exception
+
+
+def _delay_until_retry(
+    exc: Any,
+    deadline: float,
+    attempts: int,
+    default_retry_delay: Optional[float] = None,
+    delay: Optional[float] = None,
+) -> None:
     """Helper for :meth:`Session.run_in_transaction`.
 
     Detect retryable abort, and impose server-supplied delay.
@@ -1119,48 +1306,84 @@ def _delay_until_retry(exc, deadline, attempts, default_retry_delay=None):
 
     :type attempts: int
     :param attempts: number of call retries
-    """
 
-    errors = getattr(exc, "errors", None)
-    cause = errors[0] if errors else exc
+    :type default_retry_delay: Optional[float]
+    :param default_retry_delay: Optional fallback delay in seconds when the
+        server does not supply a valid positive ``RetryInfo`` duration.
+
+    :type delay: Optional[float]
+    :param delay: Optional precomputed retry delay in seconds. When omitted,
+        the delay is computed via :func:`_get_retry_delay`.
+    """
     now = time.time()
     if now >= deadline:
-        raise
+        _reraise_or_raise(exc)
 
-    delay = _get_retry_delay(cause, attempts, default_retry_delay=default_retry_delay)
+    if delay is None:
+        delay = _get_retry_delay(exc, attempts, default_retry_delay=default_retry_delay)
     if delay is not None:
         if now + delay > deadline:
-            raise
+            _reraise_or_raise(exc)
 
-        time.sleep(delay)
+        sleep_delay = min(delay, _MAX_RETRY_DELAY_SECS)
+        if sleep_delay > 0:
+            time.sleep(sleep_delay)
 
 
-def _get_retry_delay(cause, attempts, default_retry_delay=None):
-    """Helper for :func:`_delay_until_retry`.
+def _get_retry_delay(
+    cause: Any,
+    attempts: int,
+    default_retry_delay: Optional[float] = None,
+) -> float:
+    """Compute a retry delay in seconds for an aborted transaction.
 
-    :type exc: :class:`grpc.Call`
-    :param exc: exception for aborted transaction
+    Uses any valid positive server-supplied ``RetryInfo`` duration as returned
+    by the server so deadline-bounded callers can fail fast when the requested
+    delay exceeds their remaining budget. When absent, non-positive, or
+    malformed, falls back to ``default_retry_delay`` if provided (validated as
+    a non-negative finite number), or to exponential backoff with half-band
+    jitter capped at ``_MAX_RETRY_DELAY_SECS``.
+
+    :type cause: Any
+    :param cause: ``Aborted`` exception or underlying gRPC call error.
+
+    :type attempts: int
+    :param attempts: 1-based number of retry attempts.
+
+    :type default_retry_delay: Optional[float]
+    :param default_retry_delay: Optional fallback delay in seconds when the
+        server does not supply a valid positive ``RetryInfo`` duration.
 
     :rtype: float
     :returns: seconds to wait before retrying the transaction.
 
-    :type attempts: int
-    :param attempts: number of call retries
+    :raises ValueError: If ``default_retry_delay`` is negative, non-finite, or
+        not a numeric type.
     """
-    if hasattr(cause, "trailing_metadata"):
-        metadata = dict(cause.trailing_metadata())
-    else:
-        metadata = {}
-    retry_info_pb = metadata.get("google.rpc.retryinfo-bin")
-    if retry_info_pb is not None:
-        retry_info = RetryInfo()
-        retry_info.ParseFromString(retry_info_pb)
-        nanos = retry_info.retry_delay.nanos
-        return retry_info.retry_delay.seconds + nanos / 1.0e9
-    if default_retry_delay is not None:
-        return default_retry_delay
+    server_delay = _extract_server_retry_delay(cause)
+    if server_delay is not None:
+        return server_delay
 
-    return 2**attempts + random.random()
+    if default_retry_delay is not None:
+        if (
+            isinstance(default_retry_delay, bool)
+            or not isinstance(default_retry_delay, (int, float))
+            or not math.isfinite(default_retry_delay)
+            or default_retry_delay < 0
+        ):
+            raise ValueError("default_retry_delay must be a non-negative finite number")
+        return float(default_retry_delay)
+
+    exponent = max(0, attempts - 1)
+    try:
+        unclamped_delay = _DEFAULT_INITIAL_RETRY_DELAY_SECS * (
+            _DEFAULT_RETRY_DELAY_MULTIPLIER**exponent
+        )
+    except OverflowError:
+        unclamped_delay = _MAX_RETRY_DELAY_SECS
+    capped_delay = min(_MAX_RETRY_DELAY_SECS, unclamped_delay)
+    jitter_factor = 0.5 + (0.5 * random.random())
+    return capped_delay * jitter_factor
 
 
 class AtomicCounter:
