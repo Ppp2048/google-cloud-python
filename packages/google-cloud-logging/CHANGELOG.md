@@ -4,6 +4,13 @@
 
 [1]: https://pypi.org/project/google-cloud-logging/#history
 
+## [3.17.3](https://github.com/googleapis/google-cloud-python/compare/google-cloud-logging-v3.17.2...google-cloud-logging-v3.17.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **logging:** only skip the default 24 hour filter for timestamp restrictions ([#18714](https://github.com/googleapis/google-cloud-python/issues/18714)) ([00e4ef5](https://github.com/googleapis/google-cloud-python/commit/00e4ef5136a1cf2c7b913a6f41abf31dfeace66e))
+
 ## [3.17.2](https://github.com/googleapis/google-cloud-python/compare/google-cloud-logging-v3.17.1...google-cloud-logging-v3.17.2) (2026-12-02)
 
 
