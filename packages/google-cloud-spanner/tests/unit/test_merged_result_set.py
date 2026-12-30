@@ -349,3 +349,28 @@ class TestMergedResultSet(unittest.TestCase):
                 MergedResultSet(batch_snapshot, ["p1", "p2"], max_parallelism=2)
 
         self.assertTrue(first_worker_stopped.wait(timeout=5))
+
+    def test_iteration_error_closes_partition_stream(self):
+        stream_closed = Event()
+
+        class FailingStream:
+            metadata = None
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise RuntimeError("stream read failed")
+
+            def close(self):
+                stream_closed.set()
+
+        batch_snapshot = mock.MagicMock()
+        batch_snapshot.process_query_batch.return_value = FailingStream()
+
+        MergedResultSet = self._get_target_class()
+        merged = MergedResultSet(batch_snapshot, ["p1"], max_parallelism=1)
+        with self.assertRaisesRegex(RuntimeError, "stream read failed"):
+            list(merged)
+
+        self.assertTrue(stream_closed.wait(timeout=5))

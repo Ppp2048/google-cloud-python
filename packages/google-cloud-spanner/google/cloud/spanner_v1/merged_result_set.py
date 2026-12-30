@@ -45,12 +45,13 @@ class PartitionExecutor:
         self._merged_result_set: MergedResultSet = merged_result_set
         self._lazy_decode = lazy_decode
         self._queue: Queue[PartitionExecutorResult] = merged_result_set._queue
+        self._results: Any = None
 
     def run(self):
         observability_options = getattr(
             self._batch_snapshot, "observability_options", {}
         )
-        results = None
+        self._results = None
         try:
             with (
                 trace_call(
@@ -59,36 +60,39 @@ class PartitionExecutor:
                 ),
                 MetricsCapture(),
             ):
-                results = self.__run()
+                self.__run()
         except BaseException as ex:
-            self._merged_result_set._record_worker_outcome(results, is_exception=True)
+            self._merged_result_set._record_worker_outcome(
+                self._results, is_exception=True
+            )
             self._put_or_stop(PartitionExecutorResult(exception=ex))
         finally:
-            self._close_stream(results)
-            self._merged_result_set._record_worker_outcome(results, finished=True)
+            self._close_stream(self._results)
+            self._merged_result_set._record_worker_outcome(
+                self._results, finished=True
+            )
             self._put_or_stop(PartitionExecutorResult(is_last=True))
 
     def __run(self):
         if self._merged_result_set._stop_event.is_set():
-            return None
-        results = self._batch_snapshot.process_query_batch(
+            return
+        self._results = self._batch_snapshot.process_query_batch(
             self._partition_id, lazy_decode=self._lazy_decode
         )
-        for row in results:
+        for row in self._results:
             if self._merged_result_set._stop_event.is_set():
-                return results
+                return
             if self._merged_result_set._metadata is None:
-                self._set_metadata(results)
+                self._set_metadata(self._results)
             if not self._put_or_stop(PartitionExecutorResult(data=row)):
-                return results
+                return
         # Special case: The result set did not return any rows.
         # Push the metadata to the merged result set.
         if (
             self._merged_result_set._metadata is None
-            and getattr(results, "metadata", None) is not None
+            and getattr(self._results, "metadata", None) is not None
         ):
-            self._set_metadata(results)
-        return results
+            self._set_metadata(self._results)
 
     def _put_or_stop(self, item: "PartitionExecutorResult") -> bool:
         while not self._merged_result_set._stop_event.is_set():
