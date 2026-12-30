@@ -60,6 +60,22 @@ from google.cloud.spanner_dbapi.utils import (
 )
 from google.cloud.spanner_v1 import RequestOptions
 from google.cloud.spanner_v1.merged_result_set import MergedResultSet
+from google.protobuf.message import Message
+
+
+def _extract_row_count_exact(stats: Any) -> Optional[int]:
+    """Extract row_count_exact from proto-plus, pure protobuf, or mock stats."""
+    if stats is None:
+        return None
+    pb_msg = getattr(stats, "_pb", stats)
+    if isinstance(pb_msg, Message):
+        if pb_msg.WhichOneof("row_count") != "row_count_exact":
+            return None
+        return pb_msg.row_count_exact
+    row_count_exact = getattr(stats, "row_count_exact", None)
+    if isinstance(row_count_exact, int) and not isinstance(row_count_exact, bool):
+        return row_count_exact
+    return None
 
 ColumnDetails = namedtuple("column_details", ["null_ok", "spanner_type"])
 
@@ -460,10 +476,10 @@ class Cursor(object):
             self._result_set = None
         else:
             self._execute_in_rw_transaction(call_from_execute_many)
-            return (
+            return self._result_fields() is not None or (
                 self._parsed_statement.statement_type
                 not in (StatementType.INSERT, StatementType.UPDATE)
-                or self._result_fields() is not None
+                and self._row_count is None
             )
         return False
 
@@ -509,6 +525,15 @@ class Cursor(object):
                 _run_statement,
                 in_retry_mode=self._in_retry_mode or call_from_execute_many,
             )
+            # Record exact row count on plain DML statements (no result
+            # columns) so TransactionRetryHelper verifies row-count parity
+            # if the read-write transaction aborts and retries.
+            if self.description is None:
+                row_count_exact = _extract_row_count_exact(
+                    getattr(self._result_set, "stats", None)
+                )
+                if row_count_exact is not None:
+                    self._row_count = row_count_exact
         else:
             self.connection.database.run_in_transaction(
                 self._do_execute_update_in_autocommit,

@@ -3078,3 +3078,138 @@ class TestCursor(unittest.TestCase):
 
         self.assertEqual(observed_tags, ["ddl-tag"])
         self.assertIsNone(connection._connection_state.get_value(STATEMENT_TAG))
+
+    def test_execute_in_rw_transaction_plain_dml_records_rowcount_for_retry(self):
+        """Plain DML in a read-write transaction records ROW_COUNT and fails on replay rowcount drift."""
+        from google.cloud.spanner_dbapi.exceptions import RetryAborted
+        from google.cloud.spanner_dbapi.transaction_helper import ResultType
+        from google.cloud.spanner_v1 import ResultSetMetadata, ResultSetStats, StructType
+
+        connection = self._make_connection(self.INSTANCE, mock.MagicMock())
+        connection.autocommit = False
+        connection.begin()
+        cursor = self._make_one(connection)
+
+        def make_dml_result(rows_affected):
+            rs = mock.MagicMock()
+            rs.__iter__.return_value = iter([])
+            rs.metadata = ResultSetMetadata(row_type=StructType(fields=[]))
+            rs.stats = ResultSetStats(row_count_exact=rows_affected)
+            return rs
+
+        connection.run_statement = mock.Mock(return_value=make_dml_result(1))
+        sql = "UPDATE accounts SET balance = balance - 100 WHERE id = 1"
+        cursor.execute(sql)
+
+        self.assertEqual(cursor._row_count, 1)
+        self.assertEqual(cursor.rowcount, 1)
+        details = cursor.transaction_helper._statement_result_details_list[-1]
+        self.assertEqual(details.result_type, ResultType.ROW_COUNT)
+        self.assertEqual(details.result_details, 1)
+
+        # Simulate Aborted on commit while concurrent mutation changed affected row count to 0.
+        connection.run_statement = mock.Mock(return_value=make_dml_result(0))
+        with self.assertRaises(RetryAborted):
+            cursor.transaction_helper.retry_transaction(default_retry_delay=0)
+
+    def test_execute_in_rw_transaction_hint_prefixed_plain_dml_records_rowcount_for_retry(
+        self,
+    ):
+        """Hint-prefixed plain DML records ROW_COUNT and verifies parity on Aborted retry."""
+        from google.cloud.spanner_dbapi.exceptions import RetryAborted
+        from google.cloud.spanner_dbapi.transaction_helper import ResultType
+        from google.cloud.spanner_v1 import ResultSetMetadata, ResultSetStats, StructType
+
+        connection = self._make_connection(self.INSTANCE, mock.MagicMock())
+        connection.autocommit = False
+        connection.begin()
+        cursor = self._make_one(connection)
+
+        def make_dml_result(rows_affected):
+            rs = mock.MagicMock()
+            rs.__iter__.return_value = iter([])
+            rs.metadata = ResultSetMetadata(row_type=StructType(fields=[]))
+            rs.stats = ResultSetStats(row_count_exact=rows_affected)
+            return rs
+
+        connection.run_statement = mock.Mock(return_value=make_dml_result(2))
+        cursor.execute("@{LOCK_SCANNED_RANGES=exclusive} UPDATE accounts SET balance = 0 WHERE id = 1")
+
+        self.assertEqual(cursor._row_count, 2)
+        self.assertEqual(cursor.rowcount, 2)
+        details = cursor.transaction_helper._statement_result_details_list[-1]
+        self.assertEqual(details.result_type, ResultType.ROW_COUNT)
+        self.assertEqual(details.result_details, 2)
+
+        connection.run_statement = mock.Mock(return_value=make_dml_result(1))
+        with self.assertRaises(RetryAborted):
+            cursor.transaction_helper.retry_transaction(default_retry_delay=0)
+
+    def test_execute_in_rw_transaction_dml_returning_preserves_none_internal_rowcount(
+        self,
+    ):
+        """DML with THEN RETURN / RETURNING keeps _row_count=None while exposing cursor.rowcount."""
+        from google.cloud.spanner_dbapi.transaction_helper import ResultType
+        from google.cloud.spanner_v1 import ResultSetMetadata, ResultSetStats, StructType, Type, TypeCode
+
+        connection = self._make_connection(self.INSTANCE, mock.MagicMock())
+        connection.autocommit = False
+        connection.begin()
+        cursor = self._make_one(connection)
+
+        rs = mock.MagicMock()
+        rs.__iter__.return_value = iter([[42]])
+        rs.metadata = ResultSetMetadata(
+            row_type=StructType(
+                fields=[StructType.Field(name="id", type_=Type(code=TypeCode.INT64))]
+            )
+        )
+        rs.stats = ResultSetStats(row_count_exact=1)
+        connection.run_statement = mock.Mock(return_value=rs)
+
+        cursor.execute("INSERT INTO items (id) VALUES (42) THEN RETURN id")
+
+        self.assertIsNone(cursor._row_count)
+        self.assertEqual(cursor.rowcount, 1)
+        execute_details = cursor.transaction_helper._statement_result_details_list[-2]
+        self.assertEqual(execute_details.result_type, ResultType.NONE)
+        self.assertIsNone(execute_details.result_details)
+        checksum_details = cursor.transaction_helper._statement_result_details_list[-1]
+        self.assertEqual(checksum_details.result_type, ResultType.CHECKSUM)
+        self.assertEqual(cursor.fetchall(), [(42,)])
+
+    def test_execute_in_rw_transaction_plain_dml_pure_protobuf_and_unset_stats(
+        self,
+    ):
+        """Pure protobuf ResultSetStats works without __contains__, and unset stats leaves _row_count=None."""
+        from google.cloud.spanner_dbapi.transaction_helper import ResultType
+        from google.cloud.spanner_v1 import ResultSetMetadata, ResultSetStats, StructType
+
+        pure_pb_cls = ResultSetStats()._pb.__class__
+        connection = self._make_connection(self.INSTANCE, mock.MagicMock())
+        connection.autocommit = False
+        connection.begin()
+        cursor = self._make_one(connection)
+
+        rs_pb = mock.Mock()
+        rs_pb.__iter__ = mock.Mock(return_value=iter([]))
+        rs_pb.metadata = ResultSetMetadata(row_type=StructType(fields=[]))
+        rs_pb.stats = pure_pb_cls(row_count_exact=3)
+        connection.run_statement = mock.Mock(return_value=rs_pb)
+
+        cursor.execute("UPDATE accounts SET balance = 1 WHERE id = 1")
+        self.assertEqual(cursor._row_count, 3)
+        self.assertEqual(cursor.rowcount, 3)
+        self.assertEqual(
+            cursor.transaction_helper._statement_result_details_list[-1].result_type,
+            ResultType.ROW_COUNT,
+        )
+
+        rs_unset = mock.Mock()
+        rs_unset.__iter__ = mock.Mock(return_value=iter([]))
+        rs_unset.metadata = ResultSetMetadata(row_type=StructType(fields=[]))
+        rs_unset.stats = pure_pb_cls()
+        connection.run_statement = mock.Mock(return_value=rs_unset)
+
+        cursor.execute("DELETE FROM accounts WHERE id = 999")
+        self.assertIsNone(cursor._row_count)
